@@ -1,22 +1,16 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import sqlite3
 
-from dateutil import parser
+from .const import BACKOFF_SECONDS, RECOVERY_LIMIT
 from homeassistant.core import HomeAssistant
-from pathlib import Path
+
 from .const import get_storage_directory
 
 DEFAULT_SNAPSHOT_PATH = get_storage_directory() + "/hyperbase-snapshot.db"
 
-class FailedSnapshot:
-    def __init__(self, id, start_time, end_time):
-        self.failed_id = id
-        self.start_time = start_time
-        self.end_time = end_time
-
-
 class SnapshotRecorder:
-    def __init__(self, hass: HomeAssistant):
+    def __init__(self, hass: HomeAssistant, project=None):
+        self.project = project
         self.hass = hass
     
     async def async_validate_table(self):
@@ -44,8 +38,26 @@ class SnapshotRecorder:
             "id" INTEGER PRIMARY KEY,
             "timestamp" TEXT
             )""")
-    
-    
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            if "confirmed" not in {r[1] for r in db.execute("PRAGMA table_info(snapshot)")}:
+                db.execute("ALTER TABLE snapshot ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0")
+            if "state" not in {r[1] for r in db.execute("PRAGMA table_info(snapshot)")}:
+                db.execute("ALTER TABLE snapshot ADD COLUMN state TEXT DEFAULT 'pending'")
+                db.execute("ALTER TABLE snapshot ADD COLUMN slot INTEGER")
+                db.execute("UPDATE snapshot SET state='verified' WHERE confirmed=1")
+            if "resent" not in {r[1] for r in db.execute("PRAGMA table_info(snapshot)")}:
+                db.execute("ALTER TABLE snapshot ADD COLUMN resent INTEGER NOT NULL DEFAULT 0")
+            # The unconfirmed rows themselves form the queue, including legacy failures.
+            db.execute("""CREATE INDEX IF NOT EXISTS outstanding ON snapshot(
+                project_id,slot,collection_id) WHERE confirmed=0""")
+            db.execute("""CREATE TABLE IF NOT EXISTS retry_scope(
+                project TEXT, scope TEXT, failures INTEGER, due REAL,
+                PRIMARY KEY(project,scope))""")
+            db.commit()
+        finally:
+            db.close()
+
     def write_recorder(self, stored_data, project_id):
         data = [(
             message.get("timestamp"),
@@ -63,85 +75,52 @@ class SnapshotRecorder:
             cur.close()
     
     
-    def write_fail_snapshot(self, start_time, end_time):
-        with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
-            cur = db.cursor()
-            cur.execute("""
-                INSERT INTO failed(start_snapshot_time, end_snapshot_time)
-                VALUES (?, ?)
-                """, (start_time, end_time))
-            db.commit()
-            cur.close()
-    
-    
-    def query_snapshots(self, start_time, end_time, project_id):
-        with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
-            cur = db.cursor()
-            rows = cur.execute("""
-                SELECT id, connector_entity_id, "timestamp" FROM snapshot
-                WHERE "timestamp" >= ? AND "timestamp" < ? AND project_id = ?
-                """, (start_time, end_time, project_id))
-            data = rows.fetchall()
-            cur.close()
-            data_set = [(item[1], parser.isoparse(item[2]).replace(microsecond=0)) for item in data]
-            data_mapping = {}
-            for item in data:
-                data_mapping[f"{item[1]}{parser.isoparse(item[2]).replace(microsecond=0)}"] = item[0]
-            return data_set, data_mapping
-    
-    
-    def query_failed_snapshots(self):
-        FAILED_ID = 0
-        START_TIME = 1
-        END_TIME = 2
-        with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
-            cur = db.cursor()
-            rows = cur.execute("SELECT * FROM failed ORDER BY start_snapshot_time ASC")
-            data = rows.fetchall()
-            failed_snapshots = [FailedSnapshot(
-                snapshot[FAILED_ID],
-                snapshot[START_TIME],
-                snapshot[END_TIME]) for snapshot in data]
-            cur.close()
-            return failed_snapshots
-    
-    
-    def flush_failed_snapshots(self, first_entry_start_time: str, last_entry_start_time: str):
-        with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
-            cur = db.cursor()
-            cur.execute("DELETE FROM failed WHERE start_snapshot_time >= ? AND start_snapshot_time <= ?",
-                (first_entry_start_time, last_entry_start_time))
-            db.commit()
-            cur.close()
-    
-    
-    def query_snapshots_by_ids(self, id_list: list):
-        select_query = " or ".join(id_list)
-        with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
-            cur = db.cursor()
-            rows = cur.execute(f"SELECT payload FROM snapshot WHERE {select_query}")
-            payloads: list[str] = rows.fetchall()
-            cur.close()
-            return payloads
-    
-    
-    def delete_failed_snapshot_by_id(self, failed_id):
-        with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
-            cur = db.cursor()
-            cur.execute("DELETE FROM failed WHERE id = ?",
-                (failed_id, ))
-            db.commit()
-            cur.close()
-    
-    
     def delete_old_snapshots(self):
-        old_timestamp = datetime.now() - timedelta(hours=3)
-        
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=3)
         with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
-            cur = db.cursor()
-            cur.execute("""DELETE FROM snapshot WHERE "timestamp" <= ?""",
-                (old_timestamp.isoformat(), ))
-            cur.execute("DELETE FROM failed WHERE start_snapshot_time <= ?",
-                (old_timestamp.isoformat(), ))
-            db.commit()
-            cur.close()
+            db.execute("""DELETE FROM snapshot WHERE confirmed=1
+                          AND julianday(timestamp) <= julianday(?)""", (cutoff.isoformat(),))
+
+    def schedule(self, end, old, now):
+        # Freeze the original half-open interval. Also pick up late writes and
+        # unassigned rows after downtime, without widening any existing interval.
+        with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""UPDATE snapshot SET slot=? - 180 * (1 + ((? - 1 -
+                          CAST(strftime('%s',timestamp) AS INTEGER)) / 180))
+                          WHERE project_id=? AND confirmed=0 AND slot IS NULL
+                          AND CAST(strftime('%s',timestamp) AS INTEGER) < ?""",
+                       (end, end, self.project, end))
+            return db.execute("""SELECT DISTINCT slot,collection_id FROM snapshot s
+                WHERE project_id=? AND confirmed=0 AND slot < ? AND (slot < ?) = ?
+                AND NOT EXISTS (SELECT 1 FROM retry_scope r WHERE r.project=s.project_id
+                    AND r.scope IN ('*',s.collection_id) AND r.due>?)
+                ORDER BY slot,collection_id LIMIT ?""",
+                (self.project, end, end-180, old, now, RECOVERY_LIMIT if old else -1)).fetchall()
+
+    def pending(self, slot, cid, now):
+        with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
+            return db.execute("""SELECT id,connector_entity_id,timestamp,payload,state,resent
+                FROM snapshot WHERE project_id=? AND slot=? AND collection_id=? AND confirmed=0
+                AND NOT EXISTS (SELECT 1 FROM retry_scope WHERE project=? AND
+                scope IN ('*',?) AND due>?)""", (self.project,slot,cid,self.project,cid,now)).fetchall()
+
+    def mark(self, ids, state):
+        with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
+            db.executemany("""UPDATE snapshot SET state=?,confirmed=?,resent=MAX(resent,?)
+                WHERE project_id=? AND id=? AND confirmed=0""",
+                ((state, state=='verified', state=='published', self.project, i) for i in ids))
+
+    def failure(self, scope, now):
+        with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT failures FROM retry_scope WHERE project=? AND scope=?",
+                             (self.project,scope)).fetchone()
+            n = min(len(BACKOFF_SECONDS), (row[0] if row else 0)+1)
+            db.execute("INSERT OR REPLACE INTO retry_scope VALUES(?,?,?,?)",
+                       (self.project,scope,n,now+BACKOFF_SECONDS[n-1]))
+
+    def success(self, scope):
+        with sqlite3.connect(DEFAULT_SNAPSHOT_PATH) as db:
+            db.execute("DELETE FROM retry_scope WHERE project=? AND scope IN ('*',?)",
+                       (self.project,scope))
