@@ -61,6 +61,17 @@ async def async_verify_device_models(hass: HomeAssistant, connectors: list[Hyper
             
             for listened_entity in connector._listened_entities:
                 entity = er.async_get(listened_entity)
+                if entity is None:
+                    # skip listened entities that no longer exist (e.g. Tuya
+                    # diagnostic sensors that only appear after being
+                    # triggered once, or entities dropped by a device re-add)
+                    LOGGER.warning(
+                        "Hyperbase connector %s: listened entity %s no longer "
+                        "exists in the entity registry; skipping it for model "
+                        "verification",
+                        connector._connector_entity_id, listened_entity,
+                    )
+                    continue
                 if models[model_identity].get(entity.domain, None) is None:
                     models[model_identity][entity.domain] = set([])
                 

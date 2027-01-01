@@ -880,10 +880,23 @@ class HyperbaseOptionsFlowHandler(config_entries.OptionsFlow):
                         domain="event",
                         platform="hyperbase",
                         unique_id=user_input.get("connector_entity"),
+                        suggested_object_id=f"hyperbase_{user_input.get('connector_entity')}",
                         has_entity_name=True,
                         config_entry=self.config_entry,
                         original_name=get_model_identity(registering_device),
                     )
+                # Force the desired entity_id: restoration from
+                # deleted_entities ignores suggested_object_id, so rename
+                # right after creation when needed.
+                desired_entity_id = f"event.hyperbase_{user_input.get('connector_entity')}"
+                if entry.entity_id != desired_entity_id:
+                    try:
+                        entry = er.async_update_entity(entry.entity_id, new_entity_id=desired_entity_id)
+                    except Exception:
+                        LOGGER.warning(
+                            "Hyperbase connector: could not rename %s to %s "
+                            "(id taken or reserved); keeping generated id",
+                            entry.entity_id, desired_entity_id)
                 
                 
                 connector = HyperbaseConnectorEntry(
