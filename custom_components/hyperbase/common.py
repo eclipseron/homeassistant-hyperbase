@@ -1,4 +1,5 @@
 import asyncio
+import time
 from dataclasses import dataclass
 from datetime import timedelta, datetime
 from io import BytesIO
@@ -9,12 +10,12 @@ from dateutil import parser
 import httpx
 
 from .recorder import SnapshotRecorder
+from .recovery import RecoveryWorker
 
 
 from .models import DomainDeviceClass, create_schema, parse_entity_data
 from homeassistant.const import CONF_API_TOKEN, EVENT_HOMEASSISTANT_STARTED, EVENT_HOMEASSISTANT_STOP
 from homeassistant.helpers import json
-from homeassistant.util.json import json_loads
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.event import async_track_time_interval
@@ -61,6 +62,17 @@ async def async_verify_device_models(hass: HomeAssistant, connectors: list[Hyper
             
             for listened_entity in connector._listened_entities:
                 entity = er.async_get(listened_entity)
+                if entity is None:
+                    # skip listened entities that no longer exist (e.g. Tuya
+                    # diagnostic sensors that only appear after being
+                    # triggered once, or entities dropped by a device re-add)
+                    LOGGER.warning(
+                        "Hyperbase connector %s: listened entity %s no longer "
+                        "exists in the entity registry; skipping it for model "
+                        "verification",
+                        connector._connector_entity_id, listened_entity,
+                    )
+                    continue
                 if models[model_identity].get(entity.domain, None) is None:
                     models[model_identity][entity.domain] = set([])
                 
@@ -664,25 +676,34 @@ class HyperbaseProjects:
             if not self.entry.data["auth_token"]:
                 raise HyperbaseRESTConnectionError("Token not found", 401)
             
-            client.base_url = self.entry.data[CONF_BASE_URL]
-            result = await client.post(f"/api/rest/project/{self.__hyperbase_project_id}/collection/{collection_id}/records",
+            base = self.entry.data[CONF_BASE_URL].rstrip("/")
+            result = await client.post(f"{base}/api/rest/project/{self.__hyperbase_project_id}/collection/{collection_id}/records",
                 headers=headers,
                 timeout=httpx.Timeout(10, connect=5, read=20, write=5),
                 json=query)
             result.raise_for_status()
             
-            return {
-                "success": True,
-                "data": result.json().get("data"),
-                "count": result.json().get("pagination").get("total")
-            }
+            body = result.json()
+            rows = body.get("data")
+            page = body.get("pagination") or {}
+            count, total = page.get("count"), page.get("total")
+            if (result.status_code != 200 or not isinstance(rows, list)
+                    or type(count) is not int or type(total) is not int
+                    or len(rows) != count or count != total):
+                LOGGER.warning("Incomplete records for %s (count=%s total=%s)",
+                               collection_id, count, total)
+                return {"success": False, "incomplete": True}
+            for row in rows:
+                if not isinstance(row.get("hass_connector_entity"), str) or not row["hass_connector_entity"]:
+                    return {"success": False}
+                parser.isoparse(row["hass_record_date"])
+            return {"success": True, "data": rows, "count": count}
         except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
             LOGGER.error(f"({self.entry.data[CONF_PROJECT_NAME]}) Hyperbase connection failed: {exc}")
-            return {"success": False}
+            return {"success": False, "global": True}
         except httpx.HTTPStatusError as exc:
-            LOGGER.info(exc.response.json())
             LOGGER.error(f"({self.entry.data[CONF_PROJECT_NAME]}) Failed to fetch collections: {exc}")
-            return {"success": False}
+            return {"success": False, "global": exc.response.status_code in (401, 429, 502, 503)}
         except Exception as exc:
             LOGGER.error(f"({self.entry.data[CONF_PROJECT_NAME]}) Unknown error: {exc}")
             return {"success": False}
@@ -938,8 +959,10 @@ class HyperbaseTask:
         self._user_id = user_id
         self._user_collection_id = user_collection_id
         
-        self.recorder = SnapshotRecorder(self.hass)
-        
+        self.recorder = SnapshotRecorder(self.hass, self.project_manager.project_id)
+        self._now = time.time
+        self.recovery = RecoveryWorker(self)
+
         self._snapshot_buffer: list[dict] = []
         self._shutdown_callback = []
     
@@ -1014,127 +1037,14 @@ class HyperbaseTask:
         await self.hass.async_add_executor_job(self.recorder.write_recorder, snapshot_entries, self.project_manager.project_id)
 
 
-    async def _async_consistency_check(self, _last_entry_record_time: datetime):
-        hyp = await async_get_hyperbase_registry(self.hass)
-        connectors = hyp.get_connector_entries()
-        start_time = _last_entry_record_time - timedelta(minutes=4)
-        end_time = _last_entry_record_time - timedelta(minutes=1)
-        
-        _set, _mapping = await self.hass.async_add_executor_job(
-            self.recorder.query_snapshots,
-            start_time.isoformat(),
-            end_time.isoformat(),
-            self.project_manager.project_id)
-        
-        
-        await self.hass.services.async_call("recorder", "purge_entities", service_data={"entity_globs": "event.hyperbase_*"})
-        # prevent calling API if there is no collected data within given time range
-        if len(_set) < 0:
-            return
-        
-        collection_ids = []
-        for connector in connectors:
-            collection_id = self.project_manager.get_collection_id(connector._collection_name)
-            if collection_id is None:
-                model_domains_map = await async_verify_device_models(self.hass, self._connectors.entries)
-                await self.project_manager.async_revalidate_collections(model_domains_map, await_result=True)
-                collection_id = self.project_manager.get_collection_id(connector._collection_name)
-            collection_ids.append(collection_id)
-        hyperbase_data_set = set([])
-        is_success = False
-        for collection_id in collection_ids:
-            res = await self.project_manager.async_fetch_records_consistency(
-                collection_id,
-                start_time=start_time.isoformat(),
-                end_time=end_time.isoformat(),
-            )
-            if not res.get("success"):
-                is_success = False
-                break
-            
-            is_success = True
-            if res.get("count") < 1:
-                continue
-            for entry in res.get("data"):
-                hyperbase_data_set.add((entry.get("hass_connector_entity"),
-                    parser.isoparse(entry.get("hass_record_date")).replace(microsecond=0)))
-        
-        if not is_success:
-            await self.hass.services.async_call("persistent_notification", "create",
-                    service_data={
-                        "message": "Integration fails to check data consistency. Please check your Hyperbase instance",
-                        "title": "Hyperbase Connection Failure",
-                        "notification_id": "hyp_conn_failure",
-                    })
-            await self.hass.async_add_executor_job(
-                self.recorder.write_fail_snapshot,
-                start_time.isoformat(),
-                end_time.isoformat())
-            return is_success
-        
-        _set = set(_set)
-        _set.difference_update(hyperbase_data_set)
-        
-        if len(_set) > 0:
-            snapshot_ids = []
-            for item in _set:
-                snapshot_id = _mapping.get(f"{item[0]}{item[1]}")
-                id_query = f"id={snapshot_id}"
-                snapshot_ids.append(id_query)
-            payloads = await self.hass.async_add_executor_job(
-                self.recorder.query_snapshots_by_ids, snapshot_ids)
-            
-            # payload is a tuple: (data, )
-            payloads_json = [json_loads(payload[0]) for payload in payloads]
-            
-            for payload in payloads:
-                await self._async_retry_failed(payload[0])
-            
-            retry_data = {
-                "timestamp": _last_entry_record_time.isoformat(),
-                "length": len(payloads_json),
-                "data": payloads_json,
-            }
-            
-            await self.project_manager.async_create_bucket_object(retry_data)
-        
-        return is_success
+    async def _async_consistency_check(self, tick: datetime):
+        return await self.recovery.current(tick)
 
-
-    async def _async_check_failed(self, _=None):
-        failed_snapshots = await self.hass.async_add_executor_job(
-            self.recorder.query_failed_snapshots
-        )
-        if len(failed_snapshots) < 1:
-            return
-        
-        for failed_snapshot in failed_snapshots:
-            is_success = await self._async_consistency_check(datetime.fromisoformat(failed_snapshot.end_time))
-            if not is_success:
-                await self.hass.async_add_executor_job(
-                    self.recorder.delete_failed_snapshot_by_id,
-                    failed_snapshot.failed_id
-                )
-                return
-        
-        first_entry_start_time = failed_snapshots[0].start_time
-        last_entry_start_time = failed_snapshots[-1].start_time
-        
-        await self.hass.async_add_executor_job(
-            self.recorder.flush_failed_snapshots,
-            first_entry_start_time,
-            last_entry_start_time
-        )
-
+    async def _async_check_failed(self, tick=None):
+        return await self.recovery.backlog(tick)
 
     async def _async_retry_failed(self, payload):
-        self.hass.async_create_task(self.mqttc.async_publish(
-            self._mqtt_topic,
-            payload,
-            qos=1,
-            retain=False,
-        ))
-
+        await self.mqttc.async_publish(self._mqtt_topic, payload, qos=1, retain=False)
 
     def append_snapshot_buffer(self, snapshot_entry: dict):
         self._snapshot_buffer.append(snapshot_entry)

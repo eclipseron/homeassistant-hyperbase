@@ -37,3 +37,7 @@ def get_storage_directory():
     if Path.cwd() == Path("/config"):
         dir = ".storage"
     return dir
+
+RECOVERY_LIMIT = 3
+RECOVERY_SLOW_SECONDS = 2
+BACKOFF_SECONDS = (180, 360, 720, 1440, 1800)

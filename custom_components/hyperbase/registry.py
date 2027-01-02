@@ -5,7 +5,8 @@ from homeassistant.helpers.json import save_json
 from homeassistant.util.json import load_json_object
 from .util import get_model_identity
 from homeassistant.helpers.device_registry import DeviceEntry, async_get as async_get_device_registry
-from .const import get_storage_directory
+from homeassistant.helpers.entity_registry import async_get as async_get_entity_registry
+from .const import LOGGER, get_storage_directory
 
 DEFAULT_CONFIG_PATH = get_storage_directory() + "/hyperbase.config"
 
@@ -15,7 +16,49 @@ async def async_get_hyperbase_registry(hass: HomeAssistant):
     if not is_exists:
         await hass.async_add_executor_job(save_json, DEFAULT_CONFIG_PATH, {})
     registry = await hass.async_add_executor_job(load_json_object, DEFAULT_CONFIG_PATH)
+    healed = _heal_stale_listened_devices(hass, registry)
+    if healed:
+        await hass.async_add_executor_job(save_json, DEFAULT_CONFIG_PATH, registry)
     return HyperbaseRegistry(hass, registry)
+
+
+def _heal_stale_listened_devices(hass: HomeAssistant, registry: dict) -> bool:
+    """Re-resolve listened_device ids that no longer exist.
+
+    Happens whenever an integration (e.g. xtend_tuya) is removed and re-added:
+    every device gets a new registry id, but the listened entity_ids stay the
+    same. Derive the new device id from those entities so connectors keep
+    working. Returns True if anything was remapped (caller persists registry).
+    """
+    dr = async_get_device_registry(hass)
+    er = async_get_entity_registry(hass)
+    healed = False
+    for connector_entity_id, entry in registry.items():
+        old_device_id = entry.get("listened_device")
+        if dr.async_get(old_device_id) is not None:
+            continue  # device still exists, nothing to do
+        candidates = set()
+        for entity_id in entry.get("listened_entities", []):
+            entity = er.async_get(entity_id)
+            if entity is not None and entity.device_id is not None:
+                candidates.add(entity.device_id)
+        if len(candidates) == 1:
+            new_device_id = candidates.pop()
+            LOGGER.warning(
+                "Hyperbase connector %s: listened device %s no longer exists; "
+                "remapped to %s",
+                connector_entity_id, old_device_id, new_device_id,
+            )
+            entry["listened_device"] = new_device_id
+            healed = True
+        else:
+            LOGGER.warning(
+                "Hyperbase connector %s: listened device %s no longer exists and "
+                "cannot be re-resolved automatically (candidate devices: %s). "
+                "Fix hyperbase.config manually or re-add the connector.",
+                connector_entity_id, old_device_id, candidates or "none",
+            )
+    return healed
 
 
 async def remove_registry(hass: HomeAssistant, project_id: str):
